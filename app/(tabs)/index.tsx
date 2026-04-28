@@ -1,98 +1,297 @@
-import { Image } from 'expo-image';
-import { Platform, StyleSheet } from 'react-native';
+import { useEffect, useMemo, useState } from 'react';
+import {
+  ActivityIndicator,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+  Pressable,
+  Dimensions,
+  GestureResponderEvent
+} from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
+import { onAuthStateChanged } from 'firebase/auth';
+import { collection, getCountFromServer } from 'firebase/firestore';
+import Svg, { Polyline, Circle, Line, Text as SvgText, G } from 'react-native-svg';
 
-import { HelloWave } from '@/components/hello-wave';
-import ParallaxScrollView from '@/components/parallax-scroll-view';
-import { ThemedText } from '@/components/themed-text';
-import { ThemedView } from '@/components/themed-view';
-import { Link } from 'expo-router';
+import { auth, db } from '@/firebaseConfig';
 
-export default function HomeScreen() {
+const occupancyTimeline = [
+  { time: '6AM', occupancy: 20 },
+  { time: '9AM', occupancy: 55 },
+  { time: '12PM', occupancy: 80 },
+  { time: '3PM', occupancy: 50 },
+  { time: '6PM', occupancy: 85 },
+  { time: '9PM', occupancy: 35 },
+];
+
+function getStatus(percentage: number) {
+  if (percentage <= 40) {
+    return 'Quiet';
+  }
+  if (percentage <= 70) {
+    return 'Moderate';
+  }
+  return 'Busy';
+}
+
+export default function StatsScreen() {
+  const [workoutCount, setWorkoutCount] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [selectedTimeIndex, setSelectedTimeIndex] = useState<number | null>(null);
+  const currentCapacity = 80;
+  const chartWidth = Dimensions.get('window').width - 60;
+  const chartHeight = 180;
+
+  const peakSlot = useMemo(() => {
+    return occupancyTimeline.reduce((prev, curr) =>
+      curr.occupancy > prev.occupancy ? curr : prev
+    );
+  }, []);
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (user) => {
+      if (!user) {
+        setWorkoutCount(0);
+        setLoading(false);
+        return;
+      }
+
+      try {
+        const countSnap = await getCountFromServer(collection(db, 'users', user.uid, 'workouts'));
+        setWorkoutCount(countSnap.data().count);
+      } catch {
+        setWorkoutCount(0);
+      } finally {
+        setLoading(false);
+      }
+    });
+
+    return unsub;
+  }, []);
+
+  const handleChartTouch = (event: GestureResponderEvent) => {
+    const touchX = event.nativeEvent.locationX;
+    const paddingX = 20;
+    const stepX = (chartWidth - paddingX * 2) / (occupancyTimeline.length - 1);
+
+    // Find the closest point
+    let closestIndex = 0;
+    let minDistance = Infinity;
+
+    points.forEach((point, index) => {
+      const distance = Math.abs(point.x - touchX);
+      if (distance < minDistance) {
+        minDistance = distance;
+        closestIndex = index;
+      }
+    });
+
+    setSelectedTimeIndex(closestIndex);
+  };
+
+  const displayedOccupancy = selectedTimeIndex !== null
+    ? occupancyTimeline[selectedTimeIndex]
+    : occupancyTimeline.find(slot => slot.occupancy === currentCapacity) || occupancyTimeline[4];
+
+  // Calculate points for the line chart
+  const points = useMemo(() => {
+    const paddingX = 20;
+    const paddingY = 20;
+    const maxOccupancy = 100;
+    const stepX = (chartWidth - paddingX * 2) / (occupancyTimeline.length - 1);
+
+    return occupancyTimeline.map((slot, index) => ({
+      x: paddingX + index * stepX,
+      y: chartHeight - paddingY - (slot.occupancy / maxOccupancy) * (chartHeight - paddingY * 2),
+      occupancy: slot.occupancy,
+      time: slot.time,
+    }));
+  }, [chartWidth, chartHeight]);
+
   return (
-    <ParallaxScrollView
-      headerBackgroundColor={{ light: '#A1CEDC', dark: '#1D3D47' }}
-      headerImage={
-        <Image
-          source={require('@/assets/images/partial-react-logo.png')}
-          style={styles.reactLogo}
-        />
-      }>
-      <ThemedView style={styles.titleContainer}>
-        <ThemedText type="title">Welcome!</ThemedText>
-        <HelloWave />
-      </ThemedView>
-      <ThemedView style={styles.stepContainer}>
-        <ThemedText type="subtitle">Step 1: Try it</ThemedText>
-        <ThemedText>
-          Edit <ThemedText type="defaultSemiBold">app/(tabs)/index.tsx</ThemedText> to see changes.
-          Press{' '}
-          <ThemedText type="defaultSemiBold">
-            {Platform.select({
-              ios: 'cmd + d',
-              android: 'cmd + m',
-              web: 'F12',
-            })}
-          </ThemedText>{' '}
-          to open developer tools.
-        </ThemedText>
-      </ThemedView>
-      <ThemedView style={styles.stepContainer}>
-        <Link href="/modal">
-          <Link.Trigger>
-            <ThemedText type="subtitle">Step 2: Explore</ThemedText>
-          </Link.Trigger>
-          <Link.Preview />
-          <Link.Menu>
-            <Link.MenuAction title="Action" icon="cube" onPress={() => alert('Action pressed')} />
-            <Link.MenuAction
-              title="Share"
-              icon="square.and.arrow.up"
-              onPress={() => alert('Share pressed')}
-            />
-            <Link.Menu title="More" icon="ellipsis">
-              <Link.MenuAction
-                title="Delete"
-                icon="trash"
-                destructive
-                onPress={() => alert('Delete pressed')}
-              />
-            </Link.Menu>
-          </Link.Menu>
-        </Link>
+    <SafeAreaView style={styles.safeArea} edges={['top', 'bottom']}>
+      <ScrollView contentContainerStyle={styles.container}>
+        <Text style={styles.sectionLabel}>Current Capacity</Text>
 
-        <ThemedText>
-          {`Tap the Explore tab to learn more about what's included in this starter app.`}
-        </ThemedText>
-      </ThemedView>
-      <ThemedView style={styles.stepContainer}>
-        <ThemedText type="subtitle">Step 3: Get a fresh start</ThemedText>
-        <ThemedText>
-          {`When you're ready, run `}
-          <ThemedText type="defaultSemiBold">npm run reset-project</ThemedText> to get a fresh{' '}
-          <ThemedText type="defaultSemiBold">app</ThemedText> directory. This will move the current{' '}
-          <ThemedText type="defaultSemiBold">app</ThemedText> to{' '}
-          <ThemedText type="defaultSemiBold">app-example</ThemedText>.
-        </ThemedText>
-      </ThemedView>
-    </ParallaxScrollView>
+      <View style={styles.capacityCard}>
+        <View style={styles.ring}>
+          <Text style={styles.capacityValue}>{displayedOccupancy.occupancy}%</Text>
+          <Text style={styles.capacityStatus}>{getStatus(displayedOccupancy.occupancy)}</Text>
+          <Text style={styles.capacityTime}>{displayedOccupancy.time}</Text>
+        </View>
+      </View>
+
+      <View style={styles.statsRow}>
+        <View style={styles.statCard}>
+          <Text style={styles.statValue}>{currentCapacity * 0.7}</Text>
+          <Text style={styles.statLabel}>People</Text>
+        </View>
+        <View style={styles.statCard}>
+          <Text style={styles.statValue}>{peakSlot.time}</Text>
+          <Text style={styles.statLabel}>Peak</Text>
+        </View>
+        <View style={styles.statCard}>
+          {loading ? (
+            <ActivityIndicator size="small" color="#4a8f6f" />
+          ) : (
+            <Text style={styles.statValue}>{workoutCount}</Text>
+          )}
+          <Text style={styles.statLabel}>Sessions</Text>
+        </View>
+      </View>
+
+      <View style={styles.chartCard}>
+        <Text style={styles.chartTitle}>Today&apos;s Occupancy</Text>
+        <Text style={styles.chartSubtitle}>Tap on the chart to see occupancy at different times</Text>
+
+        <Pressable onPress={handleChartTouch} style={styles.chartContainer}>
+          <Svg width={chartWidth} height={chartHeight}>
+            {/* Grid lines */}
+            {[0, 25, 50, 75, 100].map((value) => {
+              const y = chartHeight - 20 - (value / 100) * (chartHeight - 40);
+              return (
+                <Line
+                  key={value}
+                  x1="20"
+                  y1={y}
+                  x2={chartWidth - 20}
+                  y2={y}
+                  stroke="#f0f3f1"
+                  strokeWidth="1"
+                />
+              );
+            })}
+
+            {/* Line chart */}
+            <Polyline
+              points={points.map(p => `${p.x},${p.y}`).join(' ')}
+              fill="none"
+              stroke="#4a8f6f"
+              strokeWidth="3"
+            />
+
+            {/* Data points */}
+            {points.map((point, index) => (
+              <Circle
+                key={index}
+                cx={point.x}
+                cy={point.y}
+                r={selectedTimeIndex === index ? 8 : 5}
+                fill={selectedTimeIndex === index ? '#2f7d59' : '#4a8f6f'}
+                stroke="#ffffff"
+                strokeWidth="2"
+              />
+            ))}
+
+            {/* X-axis labels */}
+            {points.map((point, index) => (
+              <SvgText
+                key={`label-${index}`}
+                x={point.x}
+                y={chartHeight - 5}
+                fontSize="10"
+                fill="#6d7471"
+                textAnchor="middle">
+                {point.time}
+              </SvgText>
+            ))}
+          </Svg>
+        </Pressable>
+      </View>
+      </ScrollView>
+    </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
-  titleContainer: {
-    flexDirection: 'row',
+  safeArea: {
+    flex: 1,
+    backgroundColor: '#f6f8f7',
+  },
+  container: {
+    padding: 16,
+    paddingBottom: 32,
+    gap: 16,
+  },
+  sectionLabel: {
+    fontSize: 14,
+    color: '#6d7471',
+    textAlign: 'center',
+  },
+  capacityCard: {
+    backgroundColor: '#ffffff',
+    borderRadius: 20,
+    paddingVertical: 24,
     alignItems: 'center',
-    gap: 8,
   },
-  stepContainer: {
-    gap: 8,
-    marginBottom: 8,
+  ring: {
+    width: 180,
+    height: 180,
+    borderRadius: 90,
+    borderWidth: 12,
+    borderColor: '#4a8f6f',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
-  reactLogo: {
-    height: 178,
-    width: 290,
-    bottom: 0,
-    left: 0,
-    position: 'absolute',
+  capacityValue: {
+    fontSize: 36,
+    fontWeight: '700',
+    color: '#121714',
+  },
+  capacityStatus: {
+    marginTop: 4,
+    fontSize: 14,
+    color: '#6d7471',
+  },
+  capacityTime: {
+    marginTop: 2,
+    fontSize: 12,
+    color: '#4a8f6f',
+    fontWeight: '600',
+  },
+  statsRow: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  statCard: {
+    flex: 1,
+    backgroundColor: '#ffffff',
+    borderRadius: 16,
+    padding: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+    minHeight: 86,
+  },
+  statValue: {
+    fontSize: 20,
+    fontWeight: '700',
+    color: '#121714',
+  },
+  statLabel: {
+    marginTop: 4,
+    fontSize: 12,
+    color: '#6d7471',
+  },
+  chartCard: {
+    backgroundColor: '#ffffff',
+    borderRadius: 16,
+    padding: 14,
+    gap: 10,
+  },
+  chartTitle: {
+    fontSize: 14,
+    color: '#6d7471',
+    fontWeight: '600',
+  },
+  chartSubtitle: {
+    fontSize: 11,
+    color: '#8a9490',
+    fontStyle: 'italic',
+    marginTop: -5,
+  },
+  chartContainer: {
+    alignItems: 'center',
+    marginTop: 10,
   },
 });
