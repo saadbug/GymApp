@@ -1,6 +1,8 @@
-import { useMemo, useState } from 'react';
+import * as Haptics from 'expo-haptics';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
+  Modal,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -9,8 +11,26 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+
+import { WorkoutHowToPanel } from '@/components/workout-how-to';
 import { auth } from '@/firebaseConfig';
 import { exercises, saveWorkoutSession } from '@/lib/gym';
+
+const REST_SECONDS = 30;
+
+const C = {
+  bg: '#f6f8f7',
+  surface: '#ffffff',
+  text: '#121714',
+  muted: '#6d7471',
+  subtle: '#8a9490',
+  border: '#e4eae6',
+  borderStrong: '#d7ddda',
+  accent: '#4a8f6f',
+  accentDark: '#2f7d59',
+  accentSoft: '#e6f0eb',
+  danger: '#be3f4f',
+};
 
 interface SetData {
   id: string;
@@ -29,6 +49,12 @@ function generateId() {
   return Math.random().toString(36).substring(2, 9);
 }
 
+function formatClock(totalSec: number) {
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
+}
+
 export default function LogScreen() {
   const [exerciseBlocks, setExerciseBlocks] = useState<ExerciseBlock[]>([
     {
@@ -45,9 +71,135 @@ export default function LogScreen() {
   const [saving, setSaving] = useState(false);
   const [openDropdownId, setOpenDropdownId] = useState<string | null>(null);
 
+  const sessionClockRef = useRef({
+    startedAt: 0,
+    pausedMs: 0,
+    pauseStartedAt: null as number | null,
+  });
+  const [sessionPhase, setSessionPhase] = useState<'idle' | 'running' | 'paused'>('idle');
+  const [elapsedSec, setElapsedSec] = useState(0);
+
+  const [restSecondsLeft, setRestSecondsLeft] = useState<number | null>(null);
+
   const canSave = useMemo(() => {
     return exerciseBlocks.some((block) => block.sets.length > 0);
   }, [exerciseBlocks]);
+
+  useEffect(() => {
+    if (sessionPhase !== 'running') {
+      return;
+    }
+    const tick = () => {
+      const { startedAt, pausedMs, pauseStartedAt } = sessionClockRef.current;
+      let extraPause = 0;
+      if (pauseStartedAt) {
+        extraPause = Date.now() - pauseStartedAt;
+      }
+      const sec = Math.floor((Date.now() - startedAt - pausedMs - extraPause) / 1000);
+      setElapsedSec(Math.max(0, sec));
+    };
+    tick();
+    const id = setInterval(tick, 1000);
+    return () => clearInterval(id);
+  }, [sessionPhase]);
+
+  useEffect(() => {
+    if (restSecondsLeft === null || restSecondsLeft <= 0) {
+      return;
+    }
+    const id = setTimeout(() => {
+      setRestSecondsLeft((prev) => {
+        if (prev === null || prev <= 1) {
+          void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+          return null;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => clearTimeout(id);
+  }, [restSecondsLeft]);
+
+  const startSession = useCallback(() => {
+    sessionClockRef.current = {
+      startedAt: Date.now(),
+      pausedMs: 0,
+      pauseStartedAt: null,
+    };
+    setElapsedSec(0);
+    setSessionPhase('running');
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+  }, []);
+
+  const pauseSession = useCallback(() => {
+    if (sessionPhase !== 'running') {
+      return;
+    }
+    sessionClockRef.current.pauseStartedAt = Date.now();
+    setSessionPhase('paused');
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+  }, [sessionPhase]);
+
+  const resumeSession = useCallback(() => {
+    if (sessionPhase !== 'paused') {
+      return;
+    }
+    const { pauseStartedAt } = sessionClockRef.current;
+    if (pauseStartedAt) {
+      sessionClockRef.current.pausedMs += Date.now() - pauseStartedAt;
+      sessionClockRef.current.pauseStartedAt = null;
+    }
+    setSessionPhase('running');
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+  }, [sessionPhase]);
+
+  const resetSessionClock = useCallback(() => {
+    sessionClockRef.current = { startedAt: 0, pausedMs: 0, pauseStartedAt: null };
+    setElapsedSec(0);
+    setSessionPhase('idle');
+  }, []);
+
+  const confirmEndSession = useCallback(() => {
+    if (sessionPhase === 'idle') {
+      return;
+    }
+    Alert.alert(
+      'End workout?',
+      'The session timer will stop. Your logged sets stay on screen until you save or clear.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'End session',
+          style: 'destructive',
+          onPress: () => {
+            resetSessionClock();
+            void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+          },
+        },
+      ]
+    );
+  }, [sessionPhase, resetSessionClock]);
+
+  const triggerRest = useCallback(() => {
+    setRestSecondsLeft(REST_SECONDS);
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+  }, []);
+
+  const skipRest = useCallback(() => {
+    setRestSecondsLeft(null);
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+  }, []);
+
+  const addExerciseFromCatalog = useCallback((movementName: string) => {
+    setExerciseBlocks((prev) => [
+      ...prev,
+      {
+        id: generateId(),
+        name: movementName,
+        sets: [{ id: generateId(), reps: '10', weight: '60', rpe: 7 }],
+      },
+    ]);
+    void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+  }, []);
 
   const addExerciseBlock = () => {
     setExerciseBlocks((prev) => [
@@ -68,7 +220,7 @@ export default function LogScreen() {
     setExerciseBlocks((prev) =>
       prev.map((block) => (block.id === blockId ? { ...block, name } : block))
     );
-    setOpenDropdownId(null); // Close dropdown after selection
+    setOpenDropdownId(null);
   };
 
   const toggleDropdown = (blockId: string) => {
@@ -169,128 +321,256 @@ export default function LogScreen() {
       })),
     }));
 
+    const sessionDurationSec = elapsedSec > 0 ? elapsedSec : undefined;
+
     setSaving(true);
     try {
       await saveWorkoutSession(currentUser.uid, {
         unit,
         exercises: payload,
+        ...(sessionDurationSec !== undefined ? { sessionDurationSec } : {}),
       });
       Alert.alert('Saved', 'Workout session has been saved to Firestore.');
-    } catch (error: any) {
-      Alert.alert('Save failed', error?.message ?? 'Could not save workout session.');
+      resetSessionClock();
+      setRestSecondsLeft(null);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : 'Could not save workout session.';
+      Alert.alert('Save failed', message);
     } finally {
       setSaving(false);
     }
   };
 
+  const sessionStatusLabel =
+    sessionPhase === 'idle'
+      ? 'Ready'
+      : sessionPhase === 'paused'
+        ? 'Paused'
+        : 'Live';
+
   return (
     <SafeAreaView style={styles.safeArea} edges={['top', 'bottom']}>
-      <ScrollView contentContainerStyle={styles.container}>
-        <View style={styles.headerRow}>
-          <Text style={styles.title}>Log Workout</Text>
-          <Pressable onPress={() => setUnit((prev) => (prev === 'kg' ? 'lb' : 'kg'))} style={styles.unitPill}>
-            <Text style={styles.unitText}>{unit.toUpperCase()}</Text>
-          </Pressable>
-        </View>
-
-      {exerciseBlocks.map((block) => (
-        <View key={block.id} style={styles.blockCard}>
-          <View style={styles.blockHeader}>
-            <Text style={styles.inputLabel}>Exercise</Text>
-            <Pressable onPress={() => removeExerciseBlock(block.id)}>
-              <Text style={styles.removeText}>Remove</Text>
-            </Pressable>
-          </View>
-
-          <View style={styles.dropdownContainer}>
+      <ScrollView
+        contentContainerStyle={styles.container}
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="on-drag">
+        <View style={styles.hero}>
+          <View style={styles.heroTop}>
+            <View>
+              <Text style={styles.kicker}>Workout</Text>
+              <Text style={styles.title}>Log session</Text>
+            </View>
             <Pressable
-              onPress={() => toggleDropdown(block.id)}
-              style={styles.dropdownButton}>
-              <Text style={styles.dropdownButtonText}>{block.name}</Text>
-              <Text style={styles.dropdownIcon}>{openDropdownId === block.id ? '▲' : '▼'}</Text>
+              onPress={() => setUnit((prev) => (prev === 'kg' ? 'lb' : 'kg'))}
+              style={styles.unitPill}
+              accessibilityRole="button"
+              accessibilityLabel={`Weight unit ${unit}`}>
+              <Text style={styles.unitText}>{unit.toUpperCase()}</Text>
             </Pressable>
-
-            {openDropdownId === block.id && (
-              <View style={styles.dropdownList}>
-                <ScrollView style={styles.dropdownScroll} nestedScrollEnabled>
-                  {exercises.map((name) => (
-                    <Pressable
-                      key={`${block.id}-${name}`}
-                      onPress={() => updateExerciseName(block.id, name)}
-                      style={[
-                        styles.dropdownItem,
-                        block.name === name && styles.dropdownItemActive
-                      ]}>
-                      <Text
-                        style={[
-                          styles.dropdownItemText,
-                          block.name === name && styles.dropdownItemTextActive
-                        ]}>
-                        {name}
-                      </Text>
-                      {block.name === name && <Text style={styles.checkmark}>✓</Text>}
-                    </Pressable>
-                  ))}
-                </ScrollView>
-              </View>
-            )}
           </View>
 
-          {block.sets.map((set, setIndex) => (
-            <View key={set.id} style={styles.setRow}>
-              <Text style={styles.setNumber}>{setIndex + 1}</Text>
-              <TextInput
-                value={set.weight}
-                onChangeText={(value) => updateSetField(block.id, set.id, 'weight', value)}
-                keyboardType="numeric"
-                style={styles.numberInput}
-                placeholder="Weight"
-              />
-              <TextInput
-                value={set.reps}
-                onChangeText={(value) => updateSetField(block.id, set.id, 'reps', value)}
-                keyboardType="numeric"
-                style={styles.numberInput}
-                placeholder="Reps"
-              />
-              <View style={styles.rpeWrap}>
-                <Pressable
-                  onPress={() => updateSetRpe(block.id, set.id, Math.max(1, set.rpe - 1))}
-                  style={styles.rpeButton}>
-                  <Text style={styles.rpeButtonText}>-</Text>
-                </Pressable>
-                <Text style={styles.rpeValue}>{set.rpe}</Text>
-                <Pressable
-                  onPress={() => updateSetRpe(block.id, set.id, Math.min(10, set.rpe + 1))}
-                  style={styles.rpeButton}>
-                  <Text style={styles.rpeButtonText}>+</Text>
-                </Pressable>
+          <View style={styles.sessionCard}>
+            <View style={styles.sessionCardHeader}>
+              <View style={styles.sessionTitleRow}>
+                <Text style={styles.sessionLabel}>Session timer</Text>
+                <View
+                  style={[
+                    styles.statusDot,
+                    sessionPhase === 'running' && styles.statusDotLive,
+                    sessionPhase === 'paused' && styles.statusDotPaused,
+                  ]}
+                />
+                <Text style={styles.sessionStatus}>{sessionStatusLabel}</Text>
               </View>
-              {block.sets.length > 1 && (
-                <Pressable onPress={() => removeSet(block.id, set.id)}>
-                  <Text style={styles.removeText}>x</Text>
+              <Text style={styles.sessionHint}>
+                Start when you begin training; rest countdown runs after each set.
+              </Text>
+            </View>
+
+            <Text style={styles.bigClock}>{formatClock(elapsedSec)}</Text>
+
+            <View style={styles.sessionButtons}>
+              {sessionPhase === 'idle' ? (
+                <Pressable onPress={startSession} style={styles.primaryBtn}>
+                  <Text style={styles.primaryBtnText}>Start workout</Text>
                 </Pressable>
+              ) : (
+                <>
+                  <View style={styles.sessionBtnRow}>
+                    {sessionPhase === 'running' ? (
+                      <Pressable onPress={pauseSession} style={styles.secondaryBtn}>
+                        <Text style={styles.secondaryBtnText}>Pause</Text>
+                      </Pressable>
+                    ) : (
+                      <Pressable onPress={resumeSession} style={styles.secondaryBtn}>
+                        <Text style={styles.secondaryBtnText}>Resume</Text>
+                      </Pressable>
+                    )}
+                    <Pressable onPress={confirmEndSession} style={styles.dangerOutlineBtn}>
+                      <Text style={styles.dangerOutlineText}>End</Text>
+                    </Pressable>
+                  </View>
+                </>
               )}
             </View>
-          ))}
-
-          <Pressable onPress={() => addSet(block.id)} style={styles.secondaryButton}>
-            <Text style={styles.secondaryButtonText}>Add Set</Text>
-          </Pressable>
+          </View>
         </View>
-      ))}
 
-      <Pressable onPress={addExerciseBlock} style={styles.addExerciseButton}>
-        <Text style={styles.addExerciseText}>Add Exercise</Text>
-      </Pressable>
+        <Text style={styles.sectionTitle}>Exercises</Text>
 
-      <Pressable
-        onPress={handleSaveSession}
-        disabled={!canSave || saving}
-        style={[styles.saveButton, (!canSave || saving) && styles.disabledButton]}>
-        <Text style={styles.saveButtonText}>{saving ? 'Saving...' : 'Save Session'}</Text>
-      </Pressable>
+        {exerciseBlocks.map((block, blockIndex) => (
+          <View key={block.id} style={styles.blockCard}>
+            <View style={styles.blockHeader}>
+              <Text style={styles.blockIndex}>Exercise {blockIndex + 1}</Text>
+              <Pressable onPress={() => removeExerciseBlock(block.id)} hitSlop={8}>
+                <Text style={styles.removeText}>Remove</Text>
+              </Pressable>
+            </View>
+
+            <Text style={styles.inputLabel}>Movement</Text>
+            <View style={styles.dropdownContainer}>
+              <Pressable
+                onPress={() => toggleDropdown(block.id)}
+                style={styles.dropdownButton}
+                accessibilityRole="button">
+                <Text style={styles.dropdownButtonText}>{block.name}</Text>
+                <Text style={styles.dropdownIcon}>{openDropdownId === block.id ? '▲' : '▼'}</Text>
+              </Pressable>
+
+              {openDropdownId === block.id && (
+                <View style={styles.dropdownList}>
+                  <ScrollView style={styles.dropdownScroll} nestedScrollEnabled>
+                    {exercises.map((name) => (
+                      <Pressable
+                        key={`${block.id}-${name}`}
+                        onPress={() => updateExerciseName(block.id, name)}
+                        style={[styles.dropdownItem, block.name === name && styles.dropdownItemActive]}>
+                        <Text
+                          style={[
+                            styles.dropdownItemText,
+                            block.name === name && styles.dropdownItemTextActive,
+                          ]}>
+                          {name}
+                        </Text>
+                        {block.name === name ? <Text style={styles.checkmark}>✓</Text> : null}
+                      </Pressable>
+                    ))}
+                  </ScrollView>
+                </View>
+              )}
+            </View>
+
+            <View style={styles.tableHead}>
+              <Text style={[styles.th, styles.thSet]}>#</Text>
+              <Text style={[styles.th, styles.thFlex]}>Weight ({unit})</Text>
+              <Text style={[styles.th, styles.thFlex]}>Reps</Text>
+              <Text style={[styles.th, styles.thRpe]}>RPE</Text>
+              <Text style={[styles.th, styles.thDel]} />
+            </View>
+
+            {block.sets.map((set, setIndex) => (
+              <View key={set.id} style={styles.setBlock}>
+                <View style={styles.setRow}>
+                  <Text style={styles.setNumber}>{setIndex + 1}</Text>
+                  <TextInput
+                    value={set.weight}
+                    onChangeText={(value) => updateSetField(block.id, set.id, 'weight', value)}
+                    keyboardType="decimal-pad"
+                    style={styles.numberInput}
+                    placeholder="—"
+                    placeholderTextColor={C.subtle}
+                  />
+                  <TextInput
+                    value={set.reps}
+                    onChangeText={(value) => updateSetField(block.id, set.id, 'reps', value)}
+                    keyboardType="number-pad"
+                    style={styles.numberInput}
+                    placeholder="—"
+                    placeholderTextColor={C.subtle}
+                  />
+                  <View style={styles.rpeWrap}>
+                    <Pressable
+                      onPress={() => updateSetRpe(block.id, set.id, Math.max(1, set.rpe - 1))}
+                      style={styles.rpeButton}>
+                      <Text style={styles.rpeButtonText}>−</Text>
+                    </Pressable>
+                    <Text style={styles.rpeValue}>{set.rpe}</Text>
+                    <Pressable
+                      onPress={() => updateSetRpe(block.id, set.id, Math.min(10, set.rpe + 1))}
+                      style={styles.rpeButton}>
+                      <Text style={styles.rpeButtonText}>+</Text>
+                    </Pressable>
+                  </View>
+                  {block.sets.length > 1 ? (
+                    <Pressable onPress={() => removeSet(block.id, set.id)} hitSlop={6}>
+                      <Text style={styles.removeSet}>×</Text>
+                    </Pressable>
+                  ) : (
+                    <View style={styles.removeSetPlaceholder} />
+                  )}
+                </View>
+                <Pressable
+                  onPress={triggerRest}
+                  style={styles.restRowBtn}
+                  accessibilityLabel={`Start ${REST_SECONDS} second rest after set ${setIndex + 1}`}>
+                  <Text style={styles.restRowBtnText}>Set done — start {REST_SECONDS}s rest</Text>
+                </Pressable>
+              </View>
+            ))}
+
+            <Text style={styles.restHintBlock}>
+              After each set, tap the button above to start the rest countdown ({REST_SECONDS}s).
+            </Text>
+
+            <Pressable onPress={() => addSet(block.id)} style={styles.addSetBtn}>
+              <Text style={styles.addSetBtnText}>+ Add set</Text>
+            </Pressable>
+          </View>
+        ))}
+
+        <Pressable onPress={addExerciseBlock} style={styles.addExerciseButton}>
+          <Text style={styles.addExerciseText}>+ Add exercise</Text>
+        </Pressable>
+
+        <Pressable
+          onPress={handleSaveSession}
+          disabled={!canSave || saving}
+          style={[styles.saveButton, (!canSave || saving) && styles.disabledButton]}>
+          <Text style={styles.saveButtonText}>{saving ? 'Saving…' : 'Save session'}</Text>
+        </Pressable>
+
+        <WorkoutHowToPanel gymExerciseNames={exercises} onAddToWorkoutLog={addExerciseFromCatalog} />
       </ScrollView>
+
+      <Modal transparent visible={restSecondsLeft !== null} animationType="fade">
+        <View style={styles.restOverlay}>
+          <View style={styles.restCard}>
+            <Text style={styles.restTitle}>Rest</Text>
+            <Text style={styles.restBigTime}>
+              {restSecondsLeft !== null ? formatClock(restSecondsLeft) : '00:00'}
+            </Text>
+            <Text style={styles.restSub}>
+              Next set when you&apos;re ready — default {REST_SECONDS}s between sets.
+            </Text>
+            <View style={styles.restProgressTrack}>
+              <View
+                style={[
+                  styles.restProgressFill,
+                  {
+                    width:
+                      restSecondsLeft !== null
+                        ? `${(restSecondsLeft / REST_SECONDS) * 100}%`
+                        : '0%',
+                  },
+                ]}
+              />
+            </View>
+            <Pressable onPress={skipRest} style={styles.skipRestBtn}>
+              <Text style={styles.skipRestText}>Skip rest</Text>
+            </Pressable>
+          </View>
+        </View>
+      </Modal>
     </SafeAreaView>
   );
 }
@@ -298,53 +578,186 @@ export default function LogScreen() {
 const styles = StyleSheet.create({
   safeArea: {
     flex: 1,
-    backgroundColor: '#f6f8f7',
+    backgroundColor: C.bg,
   },
   container: {
     padding: 16,
-    paddingBottom: 30,
-    gap: 14,
+    paddingBottom: 40,
+    gap: 12,
   },
-  headerRow: {
+  hero: {
+    gap: 12,
+  },
+  heroTop: {
     flexDirection: 'row',
     justifyContent: 'space-between',
-    alignItems: 'center',
+    alignItems: 'flex-start',
+  },
+  kicker: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: C.accentDark,
+    letterSpacing: 0.6,
+    textTransform: 'uppercase',
   },
   title: {
-    fontSize: 20,
+    marginTop: 4,
+    fontSize: 24,
     fontWeight: '700',
-    color: '#121714',
+    color: C.text,
   },
   unitPill: {
-    backgroundColor: '#e9eeeb',
+    backgroundColor: C.accentSoft,
     borderRadius: 999,
-    paddingHorizontal: 12,
-    paddingVertical: 6,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderWidth: 1,
+    borderColor: C.border,
   },
   unitText: {
     fontSize: 12,
     fontWeight: '700',
-    color: '#53645c',
+    color: C.accentDark,
+  },
+  sessionCard: {
+    backgroundColor: C.surface,
+    borderRadius: 20,
+    padding: 18,
+    borderWidth: 1,
+    borderColor: C.border,
+    shadowColor: '#0f2318',
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.06,
+    shadowRadius: 12,
+    elevation: 2,
+  },
+  sessionCardHeader: {
+    marginBottom: 8,
+  },
+  sessionTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    flexWrap: 'wrap',
+  },
+  sessionLabel: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: C.text,
+  },
+  statusDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    backgroundColor: C.borderStrong,
+  },
+  statusDotLive: {
+    backgroundColor: C.accent,
+  },
+  statusDotPaused: {
+    backgroundColor: '#c9a227',
+  },
+  sessionStatus: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: C.muted,
+  },
+  sessionHint: {
+    marginTop: 6,
+    fontSize: 12,
+    color: C.subtle,
+    lineHeight: 17,
+  },
+  bigClock: {
+    fontSize: 44,
+    fontWeight: '700',
+    color: C.accentDark,
+    letterSpacing: 1,
+    marginVertical: 10,
+    fontVariant: ['tabular-nums'],
+  },
+  sessionButtons: {
+    marginTop: 4,
+  },
+  sessionBtnRow: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  primaryBtn: {
+    backgroundColor: C.accentDark,
+    borderRadius: 14,
+    paddingVertical: 14,
+    alignItems: 'center',
+  },
+  primaryBtnText: {
+    color: '#fff',
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  secondaryBtn: {
+    flex: 1,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: C.borderStrong,
+    backgroundColor: C.bg,
+    paddingVertical: 13,
+    alignItems: 'center',
+  },
+  secondaryBtnText: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: C.text,
+  },
+  dangerOutlineBtn: {
+    flex: 1,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: '#e8b4bc',
+    backgroundColor: '#fff8f8',
+    paddingVertical: 13,
+    alignItems: 'center',
+  },
+  dangerOutlineText: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: C.danger,
+  },
+  sectionTitle: {
+    marginTop: 6,
+    fontSize: 14,
+    fontWeight: '700',
+    color: C.muted,
+    letterSpacing: 0.3,
   },
   blockCard: {
-    backgroundColor: '#ffffff',
-    borderRadius: 16,
-    padding: 12,
+    backgroundColor: C.surface,
+    borderRadius: 18,
+    padding: 16,
     gap: 10,
+    borderWidth: 1,
+    borderColor: C.border,
   },
   blockHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
   },
+  blockIndex: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: C.accent,
+    textTransform: 'uppercase',
+    letterSpacing: 0.8,
+  },
   inputLabel: {
     fontSize: 12,
-    color: '#6d7471',
+    color: C.muted,
     fontWeight: '600',
+    marginBottom: -4,
   },
   removeText: {
-    color: '#be3f4f',
-    fontSize: 12,
+    color: C.danger,
+    fontSize: 13,
     fontWeight: '600',
   },
   dropdownContainer: {
@@ -355,37 +768,37 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    backgroundColor: '#f3f6f4',
-    borderRadius: 10,
+    backgroundColor: C.bg,
+    borderRadius: 12,
     borderWidth: 1,
-    borderColor: '#d7ddda',
-    paddingHorizontal: 12,
-    paddingVertical: 10,
+    borderColor: C.borderStrong,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
   },
   dropdownButtonText: {
-    fontSize: 14,
-    color: '#121714',
+    fontSize: 15,
+    color: C.text,
     fontWeight: '600',
   },
   dropdownIcon: {
     fontSize: 12,
-    color: '#6d7471',
+    color: C.muted,
   },
   dropdownList: {
     position: 'absolute',
-    top: 44,
+    top: 48,
     left: 0,
     right: 0,
-    backgroundColor: '#ffffff',
-    borderRadius: 10,
+    backgroundColor: C.surface,
+    borderRadius: 12,
     borderWidth: 1,
-    borderColor: '#d7ddda',
+    borderColor: C.borderStrong,
     maxHeight: 200,
     shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.1,
-    shadowRadius: 4,
-    elevation: 3,
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.08,
+    shadowRadius: 8,
+    elevation: 4,
     zIndex: 1001,
   },
   dropdownScroll: {
@@ -395,109 +808,237 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    paddingHorizontal: 12,
-    paddingVertical: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 11,
     borderBottomWidth: 1,
-    borderBottomColor: '#f0f3f1',
+    borderBottomColor: C.border,
   },
   dropdownItemActive: {
-    backgroundColor: '#e6f0eb',
+    backgroundColor: C.accentSoft,
   },
   dropdownItemText: {
-    fontSize: 13,
+    fontSize: 14,
     color: '#43514b',
   },
   dropdownItemTextActive: {
-    color: '#2d6c4f',
+    color: C.accentDark,
     fontWeight: '600',
   },
   checkmark: {
     fontSize: 14,
-    color: '#2f7d59',
+    color: C.accentDark,
     fontWeight: '700',
+  },
+  tableHead: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 2,
+    marginTop: 8,
+    gap: 6,
+  },
+  th: {
+    fontSize: 10,
+    fontWeight: '700',
+    color: C.subtle,
+    textTransform: 'uppercase',
+    letterSpacing: 0.5,
+  },
+  thSet: { width: 18 },
+  thFlex: { flex: 1 },
+  thRpe: { width: 72, textAlign: 'center' },
+  thDel: { width: 28 },
+  setBlock: {
+    marginBottom: 6,
+    gap: 6,
   },
   setRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
+    gap: 6,
+    marginTop: 8,
   },
   setNumber: {
-    width: 14,
-    fontSize: 12,
-    color: '#6d7471',
-    fontWeight: '600',
+    width: 18,
+    fontSize: 13,
+    color: C.muted,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
   },
   numberInput: {
     flex: 1,
-    backgroundColor: '#f3f6f4',
+    backgroundColor: C.bg,
     borderRadius: 10,
     paddingHorizontal: 10,
-    paddingVertical: 8,
-    fontSize: 13,
-    color: '#121714',
+    paddingVertical: 10,
+    fontSize: 15,
+    color: C.text,
+    borderWidth: 1,
+    borderColor: C.border,
+    fontVariant: ['tabular-nums'],
   },
   rpeWrap: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
+    gap: 4,
+    width: 72,
+    justifyContent: 'center',
   },
   rpeButton: {
-    width: 22,
-    height: 22,
-    borderRadius: 11,
-    backgroundColor: '#e9eeeb',
+    width: 26,
+    height: 26,
+    borderRadius: 13,
+    backgroundColor: C.bg,
+    borderWidth: 1,
+    borderColor: C.border,
     alignItems: 'center',
     justifyContent: 'center',
   },
   rpeButtonText: {
-    fontSize: 14,
+    fontSize: 16,
     color: '#43514b',
     fontWeight: '700',
   },
   rpeValue: {
-    width: 20,
+    width: 22,
     textAlign: 'center',
-    fontSize: 12,
+    fontSize: 13,
     fontWeight: '700',
-    color: '#2d6c4f',
+    color: C.accentDark,
+    fontVariant: ['tabular-nums'],
   },
-  secondaryButton: {
+  restRowBtn: {
+    marginLeft: 24,
     borderRadius: 10,
+    backgroundColor: C.accentSoft,
     borderWidth: 1,
-    borderColor: '#d7ddda',
+    borderColor: C.border,
     paddingVertical: 10,
+    paddingHorizontal: 12,
     alignItems: 'center',
   },
-  secondaryButtonText: {
-    color: '#43514b',
-    fontSize: 13,
+  restRowBtnText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: C.accentDark,
+  },
+  removeSet: {
+    width: 22,
+    textAlign: 'center',
+    fontSize: 18,
+    color: C.danger,
     fontWeight: '600',
   },
-  addExerciseButton: {
+  removeSetPlaceholder: {
+    width: 22,
+  },
+  restHintBlock: {
+    marginTop: 4,
+    fontSize: 11,
+    color: C.subtle,
+    lineHeight: 15,
+  },
+  addSetBtn: {
+    marginTop: 10,
     borderRadius: 12,
+    borderWidth: 1,
+    borderColor: C.borderStrong,
+    borderStyle: 'dashed',
+    paddingVertical: 11,
+    alignItems: 'center',
+    backgroundColor: C.bg,
+  },
+  addSetBtnText: {
+    color: C.accentDark,
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  addExerciseButton: {
+    borderRadius: 14,
     borderWidth: 2,
     borderColor: '#c7cfca',
     borderStyle: 'dashed',
-    paddingVertical: 12,
+    paddingVertical: 14,
     alignItems: 'center',
+    backgroundColor: C.surface,
   },
   addExerciseText: {
     color: '#43514b',
     fontSize: 14,
-    fontWeight: '600',
+    fontWeight: '700',
   },
   saveButton: {
-    borderRadius: 12,
-    backgroundColor: '#2f7d59',
-    paddingVertical: 14,
+    borderRadius: 14,
+    backgroundColor: C.accentDark,
+    paddingVertical: 16,
     alignItems: 'center',
+    marginTop: 4,
   },
   saveButtonText: {
     color: '#ffffff',
-    fontSize: 15,
+    fontSize: 16,
     fontWeight: '700',
   },
   disabledButton: {
-    opacity: 0.5,
+    opacity: 0.45,
+  },
+  restOverlay: {
+    flex: 1,
+    backgroundColor: 'rgba(18, 39, 28, 0.45)',
+    justifyContent: 'flex-end',
+    padding: 16,
+    paddingBottom: 28,
+  },
+  restCard: {
+    backgroundColor: C.surface,
+    borderRadius: 22,
+    padding: 22,
+    borderWidth: 1,
+    borderColor: C.border,
+    alignItems: 'center',
+  },
+  restTitle: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: C.accent,
+    letterSpacing: 2,
+    textTransform: 'uppercase',
+  },
+  restBigTime: {
+    marginTop: 10,
+    fontSize: 56,
+    fontWeight: '700',
+    color: C.accentDark,
+    fontVariant: ['tabular-nums'],
+  },
+  restSub: {
+    marginTop: 8,
+    fontSize: 13,
+    color: C.muted,
+    textAlign: 'center',
+    lineHeight: 19,
+    paddingHorizontal: 8,
+  },
+  restProgressTrack: {
+    marginTop: 18,
+    height: 6,
+    width: '100%',
+    borderRadius: 4,
+    backgroundColor: C.border,
+    overflow: 'hidden',
+  },
+  restProgressFill: {
+    height: '100%',
+    borderRadius: 4,
+    backgroundColor: C.accent,
+  },
+  skipRestBtn: {
+    marginTop: 18,
+    paddingVertical: 12,
+    paddingHorizontal: 24,
+  },
+  skipRestText: {
+    fontSize: 15,
+    fontWeight: '700',
+    color: C.accentDark,
   },
 });

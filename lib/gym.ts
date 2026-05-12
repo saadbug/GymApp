@@ -5,6 +5,9 @@ import {
   setDoc,
   collection,
   addDoc,
+  query,
+  orderBy,
+  getDocs,
 } from 'firebase/firestore';
 
 import { db } from '@/firebaseConfig';
@@ -31,12 +34,17 @@ export interface UserProfile {
   targets: GoalTargets;
 }
 
+export type MealSource = 'preset' | 'custom' | 'openfoodfacts';
+
 export interface Meal {
   name: string;
   calories: number;
   protein: number;
   carbs: number;
   fats: number;
+  /** Portion size when values were scaled from per-100g data */
+  portionGrams?: number;
+  source?: MealSource;
 }
 
 export interface WorkoutSet {
@@ -158,10 +166,45 @@ export async function saveUserProfile(uid: string, profile: UserProfile): Promis
 
 export async function saveWorkoutSession(
   uid: string,
-  payload: { unit: 'kg' | 'lb'; exercises: WorkoutExercise[] }
+  payload: {
+    unit: 'kg' | 'lb';
+    exercises: WorkoutExercise[];
+    sessionDurationSec?: number;
+  }
 ): Promise<void> {
   await addDoc(collection(db, 'users', uid, 'workouts'), {
     ...payload,
     createdAt: serverTimestamp(),
+  });
+}
+
+export interface WeightProgressEntry {
+  id: string;
+  date: string;
+  weightKg: number;
+}
+
+export async function addWeightProgress(
+  uid: string,
+  weightKg: number,
+  dateIso: string
+): Promise<void> {
+  await addDoc(collection(db, 'users', uid, 'weightProgress'), {
+    date: dateIso,
+    weightKg,
+    createdAt: serverTimestamp(),
+  });
+}
+
+export async function listWeightProgress(uid: string): Promise<WeightProgressEntry[]> {
+  const q = query(collection(db, 'users', uid, 'weightProgress'), orderBy('date', 'asc'));
+  const snap = await getDocs(q);
+  return snap.docs.map((d) => {
+    const data = d.data();
+    return {
+      id: d.id,
+      date: typeof data.date === 'string' ? data.date : '',
+      weightKg: Number(data.weightKg) || 0,
+    };
   });
 }

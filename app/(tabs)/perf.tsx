@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
+  Alert,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -13,12 +14,53 @@ import { onAuthStateChanged } from 'firebase/auth';
 
 import { auth } from '@/firebaseConfig';
 import { defaultTargets, getUserProfile, Meal, mealDatabase } from '@/lib/gym';
+import {
+  type FoodSearchHit,
+  scalePer100ToMeal,
+  searchOpenFoodFacts,
+} from '@/lib/openFoodFacts';
+
+const C = {
+  bg: '#f6f8f7',
+  surface: '#ffffff',
+  text: '#121714',
+  muted: '#6d7471',
+  subtle: '#8a9490',
+  border: '#e4eae6',
+  accent: '#2f7d59',
+  accentSoft: '#e6f0eb',
+  peach: '#d18b54',
+  rose: '#c65f6b',
+};
+
+type TabKey = 'presets' | 'foods' | 'custom';
+
+type LoggedEntry = { id: string; meal: Meal };
+
+function generateId() {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`;
+}
 
 export default function PerfScreen() {
   const [loadingTargets, setLoadingTargets] = useState(true);
   const [targets, setTargets] = useState(defaultTargets);
-  const [searchQuery, setSearchQuery] = useState('');
-  const [loggedMeals, setLoggedMeals] = useState<Meal[]>([]);
+
+  const [loggedEntries, setLoggedEntries] = useState<LoggedEntry[]>([]);
+
+  const [tab, setTab] = useState<TabKey>('foods');
+
+  const [foodQuery, setFoodQuery] = useState('');
+  const [foodLoading, setFoodLoading] = useState(false);
+  const [foodHits, setFoodHits] = useState<FoodSearchHit[]>([]);
+  const [foodError, setFoodError] = useState<string | null>(null);
+  const [selectedHit, setSelectedHit] = useState<FoodSearchHit | null>(null);
+  const [portionGrams, setPortionGrams] = useState('100');
+
+  const [customName, setCustomName] = useState('');
+  const [customCal, setCustomCal] = useState('');
+  const [customP, setCustomP] = useState('');
+  const [customC, setCustomC] = useState('');
+  const [customF, setCustomF] = useState('');
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
@@ -39,20 +81,45 @@ export default function PerfScreen() {
     return unsubscribe;
   }, []);
 
-  const filteredMeals = useMemo(() => {
-    if (!searchQuery.trim()) {
-      return [];
+  useEffect(() => {
+    if (tab !== 'foods') {
+      return;
+    }
+    const q = foodQuery.trim();
+    if (q.length < 2) {
+      setFoodHits([]);
+      setFoodError(null);
+      setFoodLoading(false);
+      setSelectedHit(null);
+      return;
     }
 
-    return mealDatabase.filter((meal) =>
-      meal.name.toLowerCase().includes(searchQuery.toLowerCase().trim())
-    );
-  }, [searchQuery]);
+    const id = setTimeout(() => {
+      void (async () => {
+        setFoodLoading(true);
+        try {
+          const hits = await searchOpenFoodFacts(q);
+          setFoodHits(hits);
+          setFoodError(null);
+          setSelectedHit(null);
+          setPortionGrams('100');
+        } catch (e: unknown) {
+          setFoodHits([]);
+          setFoodError(e instanceof Error ? e.message : 'Search failed');
+          setSelectedHit(null);
+        } finally {
+          setFoodLoading(false);
+        }
+      })();
+    }, 450);
+
+    return () => clearTimeout(id);
+  }, [foodQuery, tab]);
 
   const totals = useMemo(
     () =>
-      loggedMeals.reduce(
-        (acc, meal) => ({
+      loggedEntries.reduce(
+        (acc, { meal }) => ({
           calories: acc.calories + meal.calories,
           protein: acc.protein + meal.protein,
           carbs: acc.carbs + meal.carbs,
@@ -60,98 +127,398 @@ export default function PerfScreen() {
         }),
         { calories: 0, protein: 0, carbs: 0, fats: 0 }
       ),
-    [loggedMeals]
+    [loggedEntries]
   );
 
-  const caloriePercentage = targets.calories
-    ? Math.min((totals.calories / targets.calories) * 100, 100)
-    : 0;
+  const caloriePct = targets.calories ? Math.min((totals.calories / targets.calories) * 100, 100) : 0;
 
-  const addMeal = (meal: Meal) => {
-    setLoggedMeals((prev) => [...prev, meal]);
-    setSearchQuery('');
-  };
+  const macroPct = useCallback(
+    (value: number, target: number) => (!target ? 0 : Math.min((value / target) * 100, 100)),
+    []
+  );
 
-  const macroPercent = (value: number, target: number) => {
-    if (!target) {
-      return 0;
+  const addEntry = useCallback((meal: Meal) => {
+    setLoggedEntries((prev) => [...prev, { id: generateId(), meal }]);
+  }, []);
+
+  const removeEntry = useCallback((id: string) => {
+    setLoggedEntries((prev) => prev.filter((e) => e.id !== id));
+  }, []);
+
+  const clearDay = useCallback(() => {
+    Alert.alert('Clear today?', 'Remove all logged meals from this list.', [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Clear', style: 'destructive', onPress: () => setLoggedEntries([]) },
+    ]);
+  }, []);
+
+  const addPreset = useCallback(
+    (meal: Meal) => {
+      addEntry({ ...meal, source: 'preset' });
+    },
+    [addEntry]
+  );
+
+  const previewScaled = useMemo(() => {
+    if (!selectedHit) {
+      return null;
     }
-    return Math.min((value / target) * 100, 100);
-  };
+    const g = Number(portionGrams.replace(',', '.'));
+    if (!Number.isFinite(g) || g <= 0) {
+      return null;
+    }
+    const label = selectedHit.brand
+      ? `${selectedHit.name} (${selectedHit.brand})`
+      : selectedHit.name;
+    return scalePer100ToMeal(label, selectedHit.per100, g);
+  }, [selectedHit, portionGrams]);
+
+  const addFromOpenFoodFacts = useCallback(() => {
+    if (!previewScaled) {
+      Alert.alert('Check portion', 'Enter a valid portion in grams (e.g. 100).');
+      return;
+    }
+    addEntry(previewScaled);
+    setSelectedHit(null);
+    setFoodQuery('');
+    setFoodHits([]);
+  }, [previewScaled, addEntry]);
+
+  const addCustomMeal = useCallback(() => {
+    const name = customName.trim();
+    const cal = Number(customCal.replace(',', '.'));
+    const p = Number(customP.replace(',', '.'));
+    const c = Number(customC.replace(',', '.'));
+    const f = Number(customF.replace(',', '.'));
+    if (!name) {
+      Alert.alert('Name required', 'Give your meal a short name.');
+      return;
+    }
+    if (!Number.isFinite(cal) || cal < 0 || cal > 20000) {
+      Alert.alert('Calories', 'Enter a sensible calorie total.');
+      return;
+    }
+    if (![p, c, f].every((x) => Number.isFinite(x) && x >= 0 && x <= 2000)) {
+      Alert.alert('Macros', 'Enter protein, carbs, and fats in grams (0 or more).');
+      return;
+    }
+    addEntry({
+      name,
+      calories: Math.round(cal),
+      protein: Math.round(p * 10) / 10,
+      carbs: Math.round(c * 10) / 10,
+      fats: Math.round(f * 10) / 10,
+      source: 'custom',
+    });
+    setCustomName('');
+    setCustomCal('');
+    setCustomP('');
+    setCustomC('');
+    setCustomF('');
+  }, [customName, customCal, customP, customC, customF, addEntry]);
+
+  const hasTargets = targets.calories > 0;
 
   return (
     <SafeAreaView style={styles.safeArea} edges={['top', 'bottom']}>
-      <ScrollView contentContainerStyle={styles.container}>
-        <Text style={styles.title}>Nutrition</Text>
-
-      <View style={styles.card}>
-        <Text style={styles.section}>Daily Calories</Text>
-        {loadingTargets ? (
-          <ActivityIndicator size="small" color="#2f7d59" />
-        ) : (
-          <>
-            <Text style={styles.bigValue}>
-              {totals.calories} <Text style={styles.subValue}>/ {targets.calories} kcal</Text>
-            </Text>
-            <View style={styles.track}>
-              <View style={[styles.fill, { width: `${caloriePercentage}%` }]} />
-            </View>
-            <Text style={styles.remainingText}>
-              {Math.max(0, targets.calories - totals.calories)} kcal remaining
-            </Text>
-          </>
-        )}
-      </View>
-
-      <View style={styles.card}>
-        <Text style={styles.section}>Macros</Text>
-
-        <Text style={styles.macroLabel}>Protein: {totals.protein}/{targets.protein} g</Text>
-        <View style={styles.track}>
-          <View style={[styles.fill, { width: `${macroPercent(totals.protein, targets.protein)}%` }]} />
+      <ScrollView contentContainerStyle={styles.container} keyboardShouldPersistTaps="handled">
+        <View style={styles.header}>
+          <Text style={styles.title}>Nutrition</Text>
+          <Text style={styles.subtitle}>
+            Log meals from quick presets, Open Food Facts (worldwide products), or your own macros.
+          </Text>
         </View>
 
-        <Text style={styles.macroLabel}>Carbs: {totals.carbs}/{targets.carbs} g</Text>
-        <View style={styles.track}>
-          <View style={[styles.fillPeach, { width: `${macroPercent(totals.carbs, targets.carbs)}%` }]} />
-        </View>
-
-        <Text style={styles.macroLabel}>Fats: {totals.fats}/{targets.fats} g</Text>
-        <View style={styles.track}>
-          <View style={[styles.fillRose, { width: `${macroPercent(totals.fats, targets.fats)}%` }]} />
-        </View>
-      </View>
-
-      <View style={styles.card}>
-        <Text style={styles.section}>Add Meal</Text>
-        <TextInput
-          style={styles.input}
-          placeholder="Search meal..."
-          value={searchQuery}
-          onChangeText={setSearchQuery}
-        />
-
-        {filteredMeals.map((meal) => (
-          <Pressable key={meal.name} onPress={() => addMeal(meal)} style={styles.mealResult}>
-            <Text style={styles.mealName}>{meal.name}</Text>
-            <Text style={styles.mealMeta}>
-              {meal.calories} kcal | P:{meal.protein} C:{meal.carbs} F:{meal.fats}
+        {!hasTargets && !loadingTargets ? (
+          <View style={styles.banner}>
+            <Text style={styles.bannerText}>
+              Set your weight and goal on the Member tab so daily calorie & macro targets appear here.
             </Text>
-          </Pressable>
-        ))}
-      </View>
+          </View>
+        ) : null}
 
-      {loggedMeals.length > 0 && (
         <View style={styles.card}>
-          <Text style={styles.section}>Today&apos;s Meals</Text>
-          {loggedMeals.map((meal, index) => (
-            <View key={`${meal.name}-${index}`} style={styles.loggedMealRow}>
-              <Text style={styles.mealName}>{meal.name}</Text>
-              <Text style={styles.mealMeta}>{meal.calories} kcal</Text>
-            </View>
-          ))}
+          <Text style={styles.cardTitle}>Today</Text>
+          {loadingTargets ? (
+            <ActivityIndicator color={C.accent} style={{ marginVertical: 12 }} />
+          ) : (
+            <>
+              <View style={styles.calorieHero}>
+                <Text style={styles.calorieBig}>{totals.calories}</Text>
+                <Text style={styles.calorieSlash}>
+                  / {hasTargets ? targets.calories : '—'} kcal
+                </Text>
+              </View>
+              <View style={styles.track}>
+                <View style={[styles.trackFill, { width: `${caloriePct}%` }]} />
+              </View>
+              <Text style={styles.remaining}>
+                {hasTargets
+                  ? `${Math.max(0, targets.calories - totals.calories)} kcal left · ${loggedEntries.length} item(s)`
+                  : `${loggedEntries.length} item(s) logged`}
+              </Text>
+
+              <View style={styles.macroRow}>
+                <View style={styles.macroCell}>
+                  <Text style={styles.macroLabel}>Protein</Text>
+                  <Text style={styles.macroVal}>
+                    {Math.round(totals.protein * 10) / 10}
+                    {hasTargets ? ` / ${targets.protein} g` : ' g'}
+                  </Text>
+                  <View style={styles.track}>
+                    <View
+                      style={[styles.trackFill, { width: `${macroPct(totals.protein, targets.protein)}%` }]}
+                    />
+                  </View>
+                </View>
+                <View style={styles.macroCell}>
+                  <Text style={styles.macroLabel}>Carbs</Text>
+                  <Text style={styles.macroVal}>
+                    {Math.round(totals.carbs * 10) / 10}
+                    {hasTargets ? ` / ${targets.carbs} g` : ' g'}
+                  </Text>
+                  <View style={styles.track}>
+                    <View
+                      style={[
+                        styles.trackFillPeach,
+                        { width: `${macroPct(totals.carbs, targets.carbs)}%` },
+                      ]}
+                    />
+                  </View>
+                </View>
+                <View style={styles.macroCell}>
+                  <Text style={styles.macroLabel}>Fats</Text>
+                  <Text style={styles.macroVal}>
+                    {Math.round(totals.fats * 10) / 10}
+                    {hasTargets ? ` / ${targets.fats} g` : ' g'}
+                  </Text>
+                  <View style={styles.track}>
+                    <View
+                      style={[
+                        styles.trackFillRose,
+                        { width: `${macroPct(totals.fats, targets.fats)}%` },
+                      ]}
+                    />
+                  </View>
+                </View>
+              </View>
+            </>
+          )}
         </View>
-      )}
+
+        <View style={styles.card}>
+          <Text style={styles.cardTitle}>Add food</Text>
+          <View style={styles.tabs}>
+            {(
+              [
+                ['presets', 'Presets'],
+                ['foods', 'Food search'],
+                ['custom', 'Custom meal'],
+              ] as const
+            ).map(([key, label]) => (
+              <Pressable
+                key={key}
+                onPress={() => setTab(key)}
+                style={[styles.tab, tab === key && styles.tabActive]}>
+                <Text style={[styles.tabText, tab === key && styles.tabTextActive]}>{label}</Text>
+              </Pressable>
+            ))}
+          </View>
+
+          {tab === 'presets' ? (
+            <View style={styles.presetGrid}>
+              {mealDatabase.map((meal) => (
+                <Pressable key={meal.name} onPress={() => addPreset(meal)} style={styles.presetChip}>
+                  <Text style={styles.presetName} numberOfLines={2}>
+                    {meal.name}
+                  </Text>
+                  <Text style={styles.presetMeta}>{meal.calories} kcal</Text>
+                </Pressable>
+              ))}
+            </View>
+          ) : null}
+
+          {tab === 'foods' ? (
+            <View style={styles.foodSection}>
+              <Text style={styles.fieldHelp}>
+                Powered by Open Food Facts — search packaged foods; nutrition is scaled from typical per-100 g values.
+              </Text>
+              <TextInput
+                style={styles.input}
+                placeholder="Search (e.g. greek yogurt, oats, bread)"
+                placeholderTextColor={C.subtle}
+                value={foodQuery}
+                onChangeText={setFoodQuery}
+                autoCorrect={false}
+              />
+              {foodLoading ? (
+                <ActivityIndicator style={{ marginVertical: 10 }} color={C.accent} />
+              ) : null}
+              {foodError ? <Text style={styles.errorText}>{foodError}</Text> : null}
+              {foodQuery.trim().length > 0 && foodQuery.trim().length < 2 ? (
+                <Text style={styles.hint}>Type at least 2 characters to search.</Text>
+              ) : null}
+
+              {foodHits.map((hit) => {
+                const active = selectedHit?.code === hit.code;
+                return (
+                  <Pressable
+                    key={hit.code}
+                    onPress={() => {
+                      setSelectedHit(hit);
+                      setPortionGrams('100');
+                    }}
+                    style={[styles.hitRow, active && styles.hitRowActive]}>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.hitName}>{hit.name}</Text>
+                      {hit.brand ? <Text style={styles.hitBrand}>{hit.brand}</Text> : null}
+                      <Text style={styles.hitPer}>
+                        Per 100 g: {Math.round(hit.per100.calories)} kcal · P {hit.per100.protein} · C{' '}
+                        {hit.per100.carbs} · F {hit.per100.fats}
+                      </Text>
+                    </View>
+                    <Text style={styles.hitChevron}>{active ? '▼' : '＋'}</Text>
+                  </Pressable>
+                );
+              })}
+
+              {selectedHit ? (
+                <View style={styles.portionCard}>
+                  <Text style={styles.portionTitle}>Portion size</Text>
+                  <View style={styles.portionRow}>
+                    <TextInput
+                      style={[styles.input, styles.portionInput]}
+                      keyboardType="decimal-pad"
+                      value={portionGrams}
+                      onChangeText={setPortionGrams}
+                    />
+                    <Text style={styles.gramsLabel}>grams</Text>
+                  </View>
+                  {previewScaled ? (
+                    <>
+                      <Text style={styles.previewLabel}>Logged as:</Text>
+                      <Text style={styles.previewName}>{previewScaled.name}</Text>
+                      <Text style={styles.previewMacros}>
+                        {previewScaled.calories} kcal · P {previewScaled.protein} · C {previewScaled.carbs} · F{' '}
+                        {previewScaled.fats}
+                      </Text>
+                      <Pressable style={styles.addFoodBtn} onPress={addFromOpenFoodFacts}>
+                        <Text style={styles.addFoodBtnText}>Add to log</Text>
+                      </Pressable>
+                    </>
+                  ) : (
+                    <Text style={styles.hint}>Enter grams (e.g. 150) to preview.</Text>
+                  )}
+                </View>
+              ) : null}
+
+              <Text style={styles.attribution}>
+                Open Food Facts is a collaborative database. Brand packaging may vary — verify labels when precision
+                matters.
+              </Text>
+            </View>
+          ) : null}
+
+          {tab === 'custom' ? (
+            <View style={styles.customSection}>
+              <Text style={styles.fieldHelp}>
+                Enter one portion manually — useful for dining hall plates, takeout, or recipes.
+              </Text>
+              <TextInput
+                style={styles.input}
+                placeholder="Meal name"
+                placeholderTextColor={C.subtle}
+                value={customName}
+                onChangeText={setCustomName}
+              />
+              <Text style={styles.fieldLabel}>Calories (kcal)</Text>
+              <TextInput
+                style={styles.input}
+                keyboardType="decimal-pad"
+                placeholder="e.g. 520"
+                placeholderTextColor={C.subtle}
+                value={customCal}
+                onChangeText={setCustomCal}
+              />
+              <View style={styles.macroInputs}>
+                <View style={styles.macroInputWrap}>
+                  <Text style={styles.fieldLabel}>Protein (g)</Text>
+                  <TextInput
+                    style={styles.input}
+                    keyboardType="decimal-pad"
+                    placeholder="0"
+                    placeholderTextColor={C.subtle}
+                    value={customP}
+                    onChangeText={setCustomP}
+                  />
+                </View>
+                <View style={styles.macroInputWrap}>
+                  <Text style={styles.fieldLabel}>Carbs (g)</Text>
+                  <TextInput
+                    style={styles.input}
+                    keyboardType="decimal-pad"
+                    placeholder="0"
+                    placeholderTextColor={C.subtle}
+                    value={customC}
+                    onChangeText={setCustomC}
+                  />
+                </View>
+                <View style={styles.macroInputWrap}>
+                  <Text style={styles.fieldLabel}>Fats (g)</Text>
+                  <TextInput
+                    style={styles.input}
+                    keyboardType="decimal-pad"
+                    placeholder="0"
+                    placeholderTextColor={C.subtle}
+                    value={customF}
+                    onChangeText={setCustomF}
+                  />
+                </View>
+              </View>
+              <Pressable style={styles.addFoodBtn} onPress={addCustomMeal}>
+                <Text style={styles.addFoodBtnText}>Add custom meal</Text>
+              </Pressable>
+            </View>
+          ) : null}
+        </View>
+
+        <View style={styles.card}>
+          <View style={styles.logHeader}>
+            <Text style={styles.cardTitle}>Today&apos;s log</Text>
+            {loggedEntries.length > 0 ? (
+              <Pressable onPress={clearDay} hitSlop={8}>
+                <Text style={styles.clearLink}>Clear</Text>
+              </Pressable>
+            ) : null}
+          </View>
+          {loggedEntries.length === 0 ? (
+            <Text style={styles.emptyLog}>Nothing logged yet — add food above.</Text>
+          ) : (
+            loggedEntries.map(({ id, meal }) => (
+              <View key={id} style={styles.logRow}>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.logName}>{meal.name}</Text>
+                  <Text style={styles.logDetail}>
+                    {meal.calories} kcal · P {meal.protein} · C {meal.carbs} · F {meal.fats}
+                    {meal.portionGrams ? ` · ${meal.portionGrams} g` : ''}
+                  </Text>
+                  {meal.source ? (
+                    <Text style={styles.logSource}>
+                      {meal.source === 'openfoodfacts'
+                        ? 'Open Food Facts'
+                        : meal.source === 'preset'
+                          ? 'Preset'
+                          : 'Custom'}
+                    </Text>
+                  ) : null}
+                </View>
+                <Pressable onPress={() => removeEntry(id)} hitSlop={10} style={styles.removeBtn}>
+                  <Text style={styles.removeBtnText}>✕</Text>
+                </Pressable>
+              </View>
+            ))
+          )}
+        </View>
       </ScrollView>
     </SafeAreaView>
   );
@@ -160,48 +527,69 @@ export default function PerfScreen() {
 const styles = StyleSheet.create({
   safeArea: {
     flex: 1,
-    backgroundColor: '#f6f8f7',
+    backgroundColor: C.bg,
   },
   container: {
     padding: 16,
-    paddingBottom: 32,
+    paddingBottom: 36,
     gap: 14,
   },
+  header: {
+    gap: 6,
+  },
   title: {
-    fontSize: 24,
+    fontSize: 26,
     fontWeight: '700',
-    color: '#121714',
+    color: C.text,
+  },
+  subtitle: {
+    fontSize: 13,
+    color: C.muted,
+    lineHeight: 19,
+  },
+  banner: {
+    backgroundColor: '#fff8e6',
+    borderRadius: 14,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: '#f0e0b4',
+  },
+  bannerText: {
+    fontSize: 12,
+    color: '#6b5a2a',
+    lineHeight: 17,
   },
   card: {
-    backgroundColor: '#ffffff',
-    borderRadius: 16,
-    padding: 14,
+    backgroundColor: C.surface,
+    borderRadius: 18,
+    padding: 16,
+    borderWidth: 1,
+    borderColor: C.border,
     gap: 10,
   },
-  section: {
-    fontSize: 14,
-    fontWeight: '700',
-    color: '#43514b',
+  cardTitle: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: C.accent,
+    letterSpacing: 0.8,
+    textTransform: 'uppercase',
   },
-  bigValue: {
-    fontSize: 28,
-    fontWeight: '700',
-    color: '#121714',
+  calorieHero: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    gap: 6,
+    flexWrap: 'wrap',
   },
-  subValue: {
+  calorieBig: {
+    fontSize: 36,
+    fontWeight: '700',
+    color: C.text,
+    fontVariant: ['tabular-nums'],
+  },
+  calorieSlash: {
     fontSize: 16,
-    color: '#6d7471',
-    fontWeight: '500',
-  },
-  remainingText: {
-    fontSize: 12,
-    color: '#6d7471',
-  },
-  macroLabel: {
-    fontSize: 12,
-    color: '#44504a',
+    color: C.muted,
     fontWeight: '600',
-    marginTop: 2,
   },
   track: {
     height: 8,
@@ -209,49 +597,296 @@ const styles = StyleSheet.create({
     backgroundColor: '#ebefed',
     overflow: 'hidden',
   },
-  fill: {
+  trackFill: {
     height: '100%',
-    backgroundColor: '#2f7d59',
+    backgroundColor: C.accent,
+    borderRadius: 99,
   },
-  fillPeach: {
+  trackFillPeach: {
     height: '100%',
-    backgroundColor: '#d18b54',
+    backgroundColor: C.peach,
+    borderRadius: 99,
   },
-  fillRose: {
+  trackFillRose: {
     height: '100%',
-    backgroundColor: '#c65f6b',
+    backgroundColor: C.rose,
+    borderRadius: 99,
+  },
+  remaining: {
+    fontSize: 12,
+    color: C.subtle,
+  },
+  macroRow: {
+    flexDirection: 'row',
+    gap: 10,
+    marginTop: 8,
+    flexWrap: 'wrap',
+  },
+  macroCell: {
+    flex: 1,
+    minWidth: 92,
+    gap: 4,
+  },
+  macroLabel: {
+    fontSize: 10,
+    fontWeight: '700',
+    color: C.subtle,
+    textTransform: 'uppercase',
+    letterSpacing: 0.5,
+  },
+  macroVal: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: C.text,
+    fontVariant: ['tabular-nums'],
+  },
+  tabs: {
+    flexDirection: 'row',
+    gap: 8,
+    marginTop: 4,
+  },
+  tab: {
+    flex: 1,
+    paddingVertical: 10,
+    borderRadius: 12,
+    backgroundColor: C.bg,
+    borderWidth: 1,
+    borderColor: C.border,
+    alignItems: 'center',
+  },
+  tabActive: {
+    backgroundColor: C.accentSoft,
+    borderColor: C.accent,
+  },
+  tabText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: C.muted,
+  },
+  tabTextActive: {
+    color: C.accent,
+    fontWeight: '700',
+  },
+  presetGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    marginTop: 6,
+  },
+  presetChip: {
+    width: '48%',
+    flexGrow: 1,
+    minWidth: 140,
+    backgroundColor: C.bg,
+    borderRadius: 14,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: C.border,
+  },
+  presetName: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: C.text,
+  },
+  presetMeta: {
+    marginTop: 6,
+    fontSize: 12,
+    fontWeight: '700',
+    color: C.accent,
+  },
+  foodSection: {
+    gap: 8,
+    marginTop: 4,
+  },
+  fieldHelp: {
+    fontSize: 11,
+    color: C.subtle,
+    lineHeight: 16,
+    marginBottom: 4,
   },
   input: {
     borderWidth: 1,
-    borderColor: '#d7ddda',
-    borderRadius: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    backgroundColor: '#fbfcfb',
-    fontSize: 14,
+    borderColor: C.border,
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    fontSize: 15,
+    backgroundColor: C.bg,
+    color: C.text,
   },
-  mealResult: {
+  errorText: {
+    color: '#be3f4f',
+    fontSize: 13,
+  },
+  hint: {
+    fontSize: 12,
+    color: C.subtle,
+    fontStyle: 'italic',
+  },
+  hitRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    padding: 12,
+    borderRadius: 14,
     borderWidth: 1,
-    borderColor: '#e4e9e6',
-    borderRadius: 10,
-    padding: 10,
-    gap: 4,
+    borderColor: C.border,
+    backgroundColor: C.bg,
+    marginTop: 6,
+    gap: 8,
   },
-  mealName: {
+  hitRowActive: {
+    borderColor: C.accent,
+    backgroundColor: C.accentSoft,
+  },
+  hitName: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: C.text,
+  },
+  hitBrand: {
+    fontSize: 11,
+    color: C.muted,
+    marginTop: 2,
+  },
+  hitPer: {
+    fontSize: 11,
+    color: C.subtle,
+    marginTop: 4,
+  },
+  hitChevron: {
+    fontSize: 14,
+    color: C.accent,
+    fontWeight: '700',
+  },
+  portionCard: {
+    marginTop: 12,
+    padding: 14,
+    borderRadius: 14,
+    backgroundColor: '#fafcfb',
+    borderWidth: 1,
+    borderColor: C.border,
+    gap: 8,
+  },
+  portionTitle: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: C.text,
+  },
+  portionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  portionInput: {
+    flex: 1,
+    maxWidth: 120,
+  },
+  gramsLabel: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: C.muted,
+  },
+  previewLabel: {
+    fontSize: 11,
+    color: C.subtle,
+    marginTop: 4,
+  },
+  previewName: {
     fontSize: 13,
     fontWeight: '600',
-    color: '#1b2d24',
+    color: C.text,
   },
-  mealMeta: {
+  previewMacros: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: C.accent,
+    fontVariant: ['tabular-nums'],
+  },
+  addFoodBtn: {
+    marginTop: 8,
+    backgroundColor: C.accent,
+    borderRadius: 14,
+    paddingVertical: 14,
+    alignItems: 'center',
+  },
+  addFoodBtnText: {
+    color: '#fff',
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  attribution: {
+    fontSize: 10,
+    color: C.subtle,
+    lineHeight: 14,
+    marginTop: 8,
+  },
+  customSection: {
+    gap: 8,
+    marginTop: 4,
+  },
+  fieldLabel: {
     fontSize: 11,
-    color: '#6d7471',
+    fontWeight: '600',
+    color: C.muted,
+    marginTop: 4,
   },
-  loggedMealRow: {
+  macroInputs: {
+    flexDirection: 'row',
+    gap: 8,
+    flexWrap: 'wrap',
+  },
+  macroInputWrap: {
+    flex: 1,
+    minWidth: 96,
+  },
+  logHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
+  },
+  clearLink: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#be3f4f',
+  },
+  emptyLog: {
+    fontSize: 13,
+    color: C.subtle,
+    fontStyle: 'italic',
+    marginTop: 4,
+  },
+  logRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 10,
+    paddingVertical: 12,
     borderBottomWidth: 1,
     borderBottomColor: '#f0f3f1',
-    paddingVertical: 8,
+  },
+  logName: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: C.text,
+  },
+  logDetail: {
+    fontSize: 12,
+    color: C.muted,
+    marginTop: 4,
+    fontVariant: ['tabular-nums'],
+  },
+  logSource: {
+    fontSize: 10,
+    color: C.subtle,
+    marginTop: 4,
+    textTransform: 'uppercase',
+    letterSpacing: 0.4,
+  },
+  removeBtn: {
+    padding: 4,
+  },
+  removeBtnText: {
+    fontSize: 16,
+    color: '#be3f4f',
+    fontWeight: '600',
   },
 });

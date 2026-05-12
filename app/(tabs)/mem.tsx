@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  Dimensions,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -11,15 +12,19 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { onAuthStateChanged, signInAnonymously, signOut } from 'firebase/auth';
+import Svg, { Circle, Line, Polyline, Text as SvgText } from 'react-native-svg';
 
 import { auth } from '@/firebaseConfig';
 import {
+  addWeightProgress,
   calculateTargets,
   defaultProfile,
   Goal,
   getUserProfile,
+  listWeightProgress,
   saveUserProfile,
   UserProfile,
+  WeightProgressEntry,
 } from '@/lib/gym';
 
 const goalOptions: { value: Goal; label: string }[] = [
@@ -28,6 +33,99 @@ const goalOptions: { value: Goal; label: string }[] = [
   { value: 'cut', label: 'Cut' },
 ];
 
+function formatShortDate(iso: string) {
+  const [y, m, d] = iso.split('-');
+  if (!m || !d) {
+    return iso;
+  }
+  return `${m}/${d}`;
+}
+
+function WeightTimelineChart({ entries }: { entries: WeightProgressEntry[] }) {
+  const chartWidth = Dimensions.get('window').width - 64;
+  const chartHeight = 140;
+
+  const sorted = useMemo(
+    () => [...entries].sort((a, b) => a.date.localeCompare(b.date)),
+    [entries]
+  );
+
+  const points = useMemo(() => {
+    if (sorted.length === 0) {
+      return [];
+    }
+    const weights = sorted.map((e) => e.weightKg);
+    const minW = Math.min(...weights);
+    const maxW = Math.max(...weights);
+    const span = maxW - minW || 1;
+    const pad = span * 0.12 || 2;
+    const lo = minW - pad;
+    const hi = maxW + pad;
+    const denom = hi - lo || 1;
+    const innerW = chartWidth - 40;
+    const n = sorted.length;
+    return sorted.map((e, i) => {
+      const x = n === 1 ? chartWidth / 2 : 20 + (i / Math.max(1, n - 1)) * innerW;
+      const y = chartHeight - 18 - ((e.weightKg - lo) / denom) * (chartHeight - 36);
+      return { x, y, weight: e.weightKg, date: e.date };
+    });
+  }, [sorted, chartWidth, chartHeight]);
+
+  if (sorted.length === 0) {
+    return (
+      <Text style={styles.timelineEmpty}>Save a weight entry to see your trend line.</Text>
+    );
+  }
+
+  const poly = points.map((p) => `${p.x},${p.y}`).join(' ');
+
+  return (
+    <View style={styles.chartWrap}>
+      <Svg width={chartWidth} height={chartHeight}>
+        {[0, 0.25, 0.5, 0.75, 1].map((t) => {
+          const y = 16 + t * (chartHeight - 36);
+          return (
+            <Line
+              key={t}
+              x1="16"
+              y1={y}
+              x2={chartWidth - 16}
+              y2={y}
+              stroke="#eef2ef"
+              strokeWidth={1}
+            />
+          );
+        })}
+        {points.length > 1 ? (
+          <Polyline points={poly} fill="none" stroke="#4a8f6f" strokeWidth={2.5} />
+        ) : null}
+        {points.map((p, index) => (
+          <Circle
+            key={`${p.date}-${index}`}
+            cx={p.x}
+            cy={p.y}
+            r={6}
+            fill="#2f7d59"
+            stroke="#ffffff"
+            strokeWidth={2}
+          />
+        ))}
+        {points.map((p, index) => (
+          <SvgText
+            key={`lab-${p.date}-${index}`}
+            x={p.x}
+            y={chartHeight - 3}
+            fontSize={9}
+            fill="#6d7471"
+            textAnchor="middle">
+            {formatShortDate(p.date)}
+          </SvgText>
+        ))}
+      </Svg>
+    </View>
+  );
+}
+
 export default function MemberScreen() {
   const [userUid, setUserUid] = useState<string | null>(null);
   const [loadingProfile, setLoadingProfile] = useState(true);
@@ -35,6 +133,12 @@ export default function MemberScreen() {
   const [signingIn, setSigningIn] = useState(false);
 
   const [profile, setProfile] = useState<UserProfile>(defaultProfile);
+
+  const [weightEntries, setWeightEntries] = useState<WeightProgressEntry[]>([]);
+  const [loadingWeights, setLoadingWeights] = useState(false);
+  const [progressWeightInput, setProgressWeightInput] = useState('');
+  const [progressDate, setProgressDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [savingProgress, setSavingProgress] = useState(false);
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
@@ -58,6 +162,26 @@ export default function MemberScreen() {
 
     return unsubscribe;
   }, []);
+
+  const refreshWeightTimeline = useCallback(async () => {
+    if (!userUid) {
+      setWeightEntries([]);
+      return;
+    }
+    setLoadingWeights(true);
+    try {
+      const rows = await listWeightProgress(userUid);
+      setWeightEntries(rows);
+    } catch {
+      setWeightEntries([]);
+    } finally {
+      setLoadingWeights(false);
+    }
+  }, [userUid]);
+
+  useEffect(() => {
+    void refreshWeightTimeline();
+  }, [refreshWeightTimeline]);
 
   const canCalculate = useMemo(() => profile.weight > 0 && profile.height > 0, [profile]);
 
@@ -114,6 +238,35 @@ export default function MemberScreen() {
 
   const handleSignOut = async () => {
     await signOut(auth);
+  };
+
+  const handleSaveWeightProgress = async () => {
+    const w = Number(progressWeightInput);
+    if (!userUid) {
+      Alert.alert('Sign in required', 'Sign in to save weight progress.');
+      return;
+    }
+    if (!progressDate || !/^\d{4}-\d{2}-\d{2}$/.test(progressDate)) {
+      Alert.alert('Invalid date', 'Use YYYY-MM-DD.');
+      return;
+    }
+    if (!Number.isFinite(w) || w <= 0 || w > 400) {
+      Alert.alert('Invalid weight', 'Enter a realistic weight in kg.');
+      return;
+    }
+
+    setSavingProgress(true);
+    try {
+      await addWeightProgress(userUid, w, progressDate);
+      setProgressWeightInput('');
+      await refreshWeightTimeline();
+      Alert.alert('Saved', 'Progress point added to your timeline.');
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : 'Could not save.';
+      Alert.alert('Save failed', message);
+    } finally {
+      setSavingProgress(false);
+    }
   };
 
   return (
@@ -221,34 +374,61 @@ export default function MemberScreen() {
             onPress={handleCalculateAndSave}
             style={[styles.primaryButton, (saving || loadingProfile || signingIn) && styles.disabledButton]}>
             <Text style={styles.primaryButtonText}>
-              {saving ? 'Saving...' : signingIn ? 'Signing in...' : 'Calculate Targets & Save'}
+              {saving ? 'Saving...' : signingIn ? 'Signing in...' : 'Save profile'}
             </Text>
           </Pressable>
         </View>
 
         <View style={styles.card}>
-          <Text style={styles.section}>Daily Targets</Text>
-          {loadingProfile ? (
-            <ActivityIndicator size="small" color="#2f7d59" />
+          <Text style={styles.section}>Weight timeline</Text>
+          <Text style={styles.helpText}>
+            Log weigh-ins over time to see how your bodyweight changes. Stored with your member account.
+          </Text>
+
+          <View style={styles.weightInputRow}>
+            <TextInput
+              style={[styles.input, styles.weightField]}
+              keyboardType="decimal-pad"
+              placeholder="Weight (kg)"
+              value={progressWeightInput}
+              onChangeText={setProgressWeightInput}
+            />
+            <TextInput
+              style={[styles.input, styles.dateField]}
+              placeholder="YYYY-MM-DD"
+              value={progressDate}
+              onChangeText={setProgressDate}
+            />
+          </View>
+
+          <Pressable
+            disabled={!userUid || savingProgress}
+            onPress={handleSaveWeightProgress}
+            style={[styles.secondaryButton, (!userUid || savingProgress) && styles.disabledButton]}>
+            <Text style={styles.secondaryButtonText}>
+              {savingProgress ? 'Saving…' : 'Save progress point'}
+            </Text>
+          </Pressable>
+
+          {loadingWeights ? (
+            <ActivityIndicator style={{ marginTop: 8 }} size="small" color="#2f7d59" />
           ) : (
-            <View style={styles.targetsGrid}>
-              <View style={styles.targetCell}>
-                <Text style={styles.targetLabel}>Calories</Text>
-                <Text style={styles.targetValue}>{profile.targets.calories} kcal</Text>
-              </View>
-              <View style={styles.targetCell}>
-                <Text style={styles.targetLabel}>Protein</Text>
-                <Text style={styles.targetValue}>{profile.targets.protein} g</Text>
-              </View>
-              <View style={styles.targetCell}>
-                <Text style={styles.targetLabel}>Carbs</Text>
-                <Text style={styles.targetValue}>{profile.targets.carbs} g</Text>
-              </View>
-              <View style={styles.targetCell}>
-                <Text style={styles.targetLabel}>Fats</Text>
-                <Text style={styles.targetValue}>{profile.targets.fats} g</Text>
-              </View>
-            </View>
+            <>
+              <WeightTimelineChart entries={weightEntries} />
+              {weightEntries.length > 0 ? (
+                <View style={styles.timelineList}>
+                  {[...weightEntries]
+                    .sort((a, b) => b.date.localeCompare(a.date))
+                    .slice(0, 6)
+                    .map((row) => (
+                      <View key={row.id} style={styles.timelineRow}>
+                        <Text style={styles.timelineDate}>{row.date}</Text>
+                        <Text style={styles.timelineKg}>{row.weightKg.toFixed(1)} kg</Text>
+                      </View>
+                    ))}
+                </View>
+              ) : null}
+            </>
           )}
         </View>
       </ScrollView>
@@ -383,25 +563,50 @@ const styles = StyleSheet.create({
   disabledButton: {
     opacity: 0.5,
   },
-  targetsGrid: {
+  weightInputRow: {
     flexDirection: 'row',
-    flexWrap: 'wrap',
     gap: 8,
+    flexWrap: 'wrap',
   },
-  targetCell: {
-    width: '48%',
+  weightField: {
+    flex: 2,
+    minWidth: 120,
+  },
+  dateField: {
+    flex: 1,
+    minWidth: 110,
+  },
+  chartWrap: {
+    marginTop: 10,
+    alignItems: 'center',
+  },
+  timelineEmpty: {
+    marginTop: 10,
+    fontSize: 12,
+    color: '#8a9490',
+    fontStyle: 'italic',
+    textAlign: 'center',
+  },
+  timelineList: {
+    marginTop: 10,
+    gap: 6,
+  },
+  timelineRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
     backgroundColor: '#f3f7f5',
     borderRadius: 10,
-    padding: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
   },
-  targetLabel: {
-    fontSize: 11,
-    color: '#6d7471',
+  timelineDate: {
+    fontSize: 13,
+    color: '#43514b',
+    fontWeight: '600',
   },
-  targetValue: {
-    marginTop: 3,
-    fontSize: 14,
+  timelineKg: {
+    fontSize: 13,
     fontWeight: '700',
-    color: '#1b2d24',
+    color: '#2f7d59',
   },
 });
