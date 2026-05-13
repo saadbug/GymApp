@@ -13,8 +13,12 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { WorkoutHowToPanel } from '@/components/workout-how-to';
-import { auth } from '@/firebaseConfig';
-import { exercises, saveWorkoutSession } from '@/lib/gym';
+import { GymTheme } from '@/constants/gymTheme';
+import { useToast } from '@/context/ToastContext';
+import { useGymUser } from '@/hooks/useGymUser';
+import { friendlyFirebaseMessage } from '@/lib/firebaseErrors';
+import { exercises } from '@/lib/gym';
+import { repoSaveWorkout } from '@/lib/gymRepository';
 
 const REST_SECONDS = 30;
 
@@ -56,6 +60,9 @@ function formatClock(totalSec: number) {
 }
 
 export default function LogScreen() {
+  const toast = useToast();
+  const { ready, backend, isCloud } = useGymUser();
+
   const [exerciseBlocks, setExerciseBlocks] = useState<ExerciseBlock[]>([
     {
       id: generateId(),
@@ -305,18 +312,31 @@ export default function LogScreen() {
     if (!canSave || saving) {
       return;
     }
-
-    const currentUser = auth.currentUser;
-    if (!currentUser) {
-      Alert.alert('Sign in required', 'Please sign in from the Member tab before saving workouts.');
+    if (!ready || !backend) {
+      toast.show('Still starting up — try again in a moment.', 'info');
       return;
+    }
+
+    for (const block of exerciseBlocks) {
+      for (const set of block.sets) {
+        const reps = Number(set.reps.replace(',', '.'));
+        const weight = Number(set.weight.replace(',', '.'));
+        if (!Number.isFinite(reps) || reps < 0 || reps > 999) {
+          toast.show(`Check reps for ${block.name} (use 0–999).`, 'error');
+          return;
+        }
+        if (!Number.isFinite(weight) || weight < 0 || weight > 2000) {
+          toast.show(`Check weight for ${block.name}.`, 'error');
+          return;
+        }
+      }
     }
 
     const payload = exerciseBlocks.map((block) => ({
       name: block.name,
       sets: block.sets.map((set) => ({
-        reps: Number(set.reps) || 0,
-        weight: Number(set.weight) || 0,
+        reps: Math.round(Number(set.reps.replace(',', '.')) || 0),
+        weight: Number(set.weight.replace(',', '.')) || 0,
         rpe: set.rpe,
       })),
     }));
@@ -325,17 +345,19 @@ export default function LogScreen() {
 
     setSaving(true);
     try {
-      await saveWorkoutSession(currentUser.uid, {
+      await repoSaveWorkout(backend, {
         unit,
         exercises: payload,
         ...(sessionDurationSec !== undefined ? { sessionDurationSec } : {}),
       });
-      Alert.alert('Saved', 'Workout session has been saved to Firestore.');
+      toast.show(
+        isCloud ? 'Workout saved to the cloud.' : 'Workout saved on this device.',
+        'success'
+      );
       resetSessionClock();
       setRestSecondsLeft(null);
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : 'Could not save workout session.';
-      Alert.alert('Save failed', message);
+      toast.show(friendlyFirebaseMessage(error, 'Could not save this workout.'), 'error');
     } finally {
       setSaving(false);
     }
@@ -354,6 +376,16 @@ export default function LogScreen() {
         contentContainerStyle={styles.container}
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag">
+        {ready && !isCloud ? (
+          <View style={styles.syncBanner} accessibilityRole="text">
+            <Text style={styles.syncBannerTitle}>Device storage</Text>
+            <Text style={styles.syncBannerBody}>
+              Sessions save on this phone without a cloud account. Connect cloud from the Member tab if your Firebase
+              project allows anonymous sign-in.
+            </Text>
+          </View>
+        ) : null}
+
         <View style={styles.hero}>
           <View style={styles.heroTop}>
             <View>
@@ -584,6 +616,26 @@ const styles = StyleSheet.create({
     padding: 16,
     paddingBottom: 40,
     gap: 12,
+  },
+  syncBanner: {
+    backgroundColor: GymTheme.warningBg,
+    borderRadius: 14,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: GymTheme.warningBorder,
+    gap: 4,
+  },
+  syncBannerTitle: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: GymTheme.warningText,
+    textTransform: 'uppercase',
+    letterSpacing: 0.6,
+  },
+  syncBannerBody: {
+    fontSize: 12,
+    lineHeight: 17,
+    color: GymTheme.warningText,
   },
   hero: {
     gap: 12,

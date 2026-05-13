@@ -10,10 +10,13 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { onAuthStateChanged } from 'firebase/auth';
 
-import { auth } from '@/firebaseConfig';
-import { defaultTargets, getUserProfile, Meal, mealDatabase } from '@/lib/gym';
+import { GymTheme } from '@/constants/gymTheme';
+import { useToast } from '@/context/ToastContext';
+import { useGymUser } from '@/hooks/useGymUser';
+import { friendlyFirebaseMessage } from '@/lib/firebaseErrors';
+import { defaultTargets, Meal, mealDatabase } from '@/lib/gym';
+import { repoGetProfile } from '@/lib/gymRepository';
 import {
   type FoodSearchHit,
   scalePer100ToMeal,
@@ -21,14 +24,14 @@ import {
 } from '@/lib/openFoodFacts';
 
 const C = {
-  bg: '#f6f8f7',
-  surface: '#ffffff',
-  text: '#121714',
-  muted: '#6d7471',
-  subtle: '#8a9490',
-  border: '#e4eae6',
-  accent: '#2f7d59',
-  accentSoft: '#e6f0eb',
+  bg: GymTheme.canvas,
+  surface: GymTheme.surface,
+  text: GymTheme.text,
+  muted: GymTheme.muted,
+  subtle: GymTheme.subtle,
+  border: GymTheme.border,
+  accent: GymTheme.primary,
+  accentSoft: GymTheme.primarySoft,
   peach: '#d18b54',
   rose: '#c65f6b',
 };
@@ -42,6 +45,9 @@ function generateId() {
 }
 
 export default function PerfScreen() {
+  const toast = useToast();
+  const { ready, backend, isCloud } = useGymUser();
+
   const [loadingTargets, setLoadingTargets] = useState(true);
   const [targets, setTargets] = useState(defaultTargets);
 
@@ -63,23 +69,22 @@ export default function PerfScreen() {
   const [customF, setCustomF] = useState('');
 
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, async (user) => {
-      if (!user) {
-        setTargets(defaultTargets);
-        setLoadingTargets(false);
-        return;
-      }
-
+    if (!ready || !backend) {
+      return;
+    }
+    setLoadingTargets(true);
+    void (async () => {
       try {
-        const profile = await getUserProfile(user.uid);
+        const profile = await repoGetProfile(backend);
         setTargets(profile?.targets ?? defaultTargets);
+      } catch (e) {
+        setTargets(defaultTargets);
+        toast.show(friendlyFirebaseMessage(e, 'Could not load nutrition targets.'), 'error');
       } finally {
         setLoadingTargets(false);
       }
-    });
-
-    return unsubscribe;
-  }, []);
+    })();
+  }, [ready, backend, toast]);
 
   useEffect(() => {
     if (tab !== 'foods') {
@@ -105,7 +110,7 @@ export default function PerfScreen() {
           setPortionGrams('100');
         } catch (e: unknown) {
           setFoodHits([]);
-          setFoodError(e instanceof Error ? e.message : 'Search failed');
+          setFoodError(friendlyFirebaseMessage(e, 'Search failed — check your connection.'));
           setSelectedHit(null);
         } finally {
           setFoodLoading(false);
@@ -175,14 +180,15 @@ export default function PerfScreen() {
 
   const addFromOpenFoodFacts = useCallback(() => {
     if (!previewScaled) {
-      Alert.alert('Check portion', 'Enter a valid portion in grams (e.g. 100).');
+      toast.show('Enter a valid portion in grams (for example 100 or 150).', 'error');
       return;
     }
     addEntry(previewScaled);
     setSelectedHit(null);
     setFoodQuery('');
     setFoodHits([]);
-  }, [previewScaled, addEntry]);
+    toast.show('Added to today’s log.', 'success');
+  }, [previewScaled, addEntry, toast]);
 
   const addCustomMeal = useCallback(() => {
     const name = customName.trim();
@@ -191,15 +197,15 @@ export default function PerfScreen() {
     const c = Number(customC.replace(',', '.'));
     const f = Number(customF.replace(',', '.'));
     if (!name) {
-      Alert.alert('Name required', 'Give your meal a short name.');
+      toast.show('Add a short meal name so you can recognize it later.', 'error');
       return;
     }
     if (!Number.isFinite(cal) || cal < 0 || cal > 20000) {
-      Alert.alert('Calories', 'Enter a sensible calorie total.');
+      toast.show('Calories should be between 0 and 20,000 for one portion.', 'error');
       return;
     }
     if (![p, c, f].every((x) => Number.isFinite(x) && x >= 0 && x <= 2000)) {
-      Alert.alert('Macros', 'Enter protein, carbs, and fats in grams (0 or more).');
+      toast.show('Macros should be in grams, between 0 and 2000 each.', 'error');
       return;
     }
     addEntry({
@@ -215,7 +221,8 @@ export default function PerfScreen() {
     setCustomP('');
     setCustomC('');
     setCustomF('');
-  }, [customName, customCal, customP, customC, customF, addEntry]);
+    toast.show('Custom meal added.', 'success');
+  }, [customName, customCal, customP, customC, customF, addEntry, toast]);
 
   const hasTargets = targets.calories > 0;
 
@@ -223,16 +230,26 @@ export default function PerfScreen() {
     <SafeAreaView style={styles.safeArea} edges={['top', 'bottom']}>
       <ScrollView contentContainerStyle={styles.container} keyboardShouldPersistTaps="handled">
         <View style={styles.header}>
+          <Text style={styles.eyebrow}>Fuel</Text>
           <Text style={styles.title}>Nutrition</Text>
           <Text style={styles.subtitle}>
             Log meals from quick presets, Open Food Facts (worldwide products), or your own macros.
           </Text>
         </View>
 
+        {!isCloud && ready ? (
+          <View style={styles.cloudHint}>
+            <Text style={styles.cloudHintText}>
+              Targets follow your Member profile on this device until cloud sync is enabled.
+            </Text>
+          </View>
+        ) : null}
+
         {!hasTargets && !loadingTargets ? (
           <View style={styles.banner}>
             <Text style={styles.bannerText}>
-              Set your weight and goal on the Member tab so daily calorie & macro targets appear here.
+              Set your weight and goal on the Member tab so daily calorie and macro targets appear here. The app still
+              works: you can log food without targets.
             </Text>
           </View>
         ) : null}
@@ -536,6 +553,25 @@ const styles = StyleSheet.create({
   },
   header: {
     gap: 6,
+  },
+  eyebrow: {
+    fontSize: 11,
+    fontWeight: '800',
+    letterSpacing: 1.1,
+    color: C.accent,
+    textTransform: 'uppercase',
+  },
+  cloudHint: {
+    backgroundColor: GymTheme.primarySoft,
+    borderRadius: 14,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: GymTheme.border,
+  },
+  cloudHintText: {
+    fontSize: 12,
+    lineHeight: 17,
+    color: GymTheme.textSecondary,
   },
   title: {
     fontSize: 26,
